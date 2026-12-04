@@ -1,1058 +1,1004 @@
+// Nonogram solver: exact line-DP propagation + belief-propagation decimation/DFS + CDCL fallback.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// Line solve with 4-word bitsets (states <= 128). Forced cells into a.
-// Returns -1 contradiction, else 1 if changed.
-const lsF = new Uint32Array(72 * 4), lsB = new Uint32Array(72 * 4);
-const maskCache = new Map();
-function lineMasks(b) {
-  let m = maskCache.get(b);
-  if (m) return m;
+let W = 0, H = 0, N = 0;
+let g: Int8Array;
+let RC: number[][] = [], CC: number[][] = [];
+let trail: Int32Array, tl = 0;
+let rowU: Int32Array, colU: Int32Array, unk = 0;
+let queue: Int32Array, qh = 0, qt = 0, inq: Uint8Array;
+let lineSolves = 0, bpLines = 0, nodesUsed = 0;
+
+const cells = new Int8Array(128);
+const pf = new Int16Array(129), pe = new Int16Array(129);
+const canB = new Uint8Array(40 * 129), reachB = new Uint8Array(40 * 129);
+const placeOK = new Uint8Array(40 * 129);
+const diff = new Int16Array(130), sepE = new Uint8Array(129);
+const forcedIdx = new Int32Array(128), forcedVal = new Int8Array(128);
+
+function lineSolve(n: number, b: number[]): number {
+  lineSolves++;
   const k = b.length;
-  const off = [0];
-  for (let j = 0; j < k; j++) off.push(off[j] + b[j] + 1);
-  const fillMask = new Uint32Array(4), closeMask = new Uint32Array(4), gapMask = new Uint32Array(4);
-  const setBit = (arr, s) => { arr[s >> 5] |= 1 << (s & 31); };
-  for (let j = 0; j <= k; j++) {
-    setBit(gapMask, off[j]);
-    if (j < k) {
-      setBit(closeMask, off[j] + b[j]);
-      for (let t = 0; t < b[j]; t++) setBit(fillMask, off[j] + t);
+  pf[0] = 0; pe[0] = 0;
+  for (let j = 0; j < n; j++) {
+    pf[j + 1] = pf[j] + (cells[j] === 1 ? 1 : 0);
+    pe[j + 1] = pe[j] + (cells[j] === -1 ? 1 : 0);
+  }
+  const S = n + 1;
+  for (let i = 0; i < k; i++) {
+    const L = b[i];
+    for (let s = 0; s + L <= n; s++) {
+      placeOK[i * S + s] = pe[s + L] - pe[s] === 0 && (s === 0 || cells[s - 1] !== 1) && (s + L === n || cells[s + L] !== 1) ? 1 : 0;
     }
   }
-  const endB = new Uint32Array(4);
-  setBit(endB, off[k]);
-  if (k) setBit(endB, off[k - 1] + b[k - 1]);
-  m = { off, fillMask, closeMask, gapMask, endB };
-  maskCache.set(b, m);
-  return m;
-}
-function lineSolve(a, b) {
-  const n = a.length;
-  const { fillMask, closeMask, gapMask, endB } = lineMasks(b);
-  const F = lsF, B = lsB;
-  F.fill(0, 0, (n + 1) * 4);
-  B.fill(0, 0, (n + 1) * 4);
-  F[0] = 1;
-  for (let i = 0; i < n; i++) {
-    const v = a[i], f = i * 4, g = (i + 1) * 4;
-    if (v !== 1) {
-      for (let w = 0; w < 4; w++) {
-        let x = (F[f + w] & closeMask[w]) << 1;
-        if (w) x |= (F[f + w - 1] & closeMask[w - 1]) >>> 31;
-        F[g + w] |= (F[f + w] & gapMask[w]) | x;
-      }
-    }
-    if (v !== 2) {
-      for (let w = 0; w < 4; w++) {
-        let x = (F[f + w] & fillMask[w]) << 1;
-        if (w) x |= (F[f + w - 1] & fillMask[w - 1]) >>> 31;
-        F[g + w] |= x;
-      }
+  for (let j = 0; j <= n; j++) canB[k * S + j] = pf[n] - pf[j] === 0 ? 1 : 0;
+  for (let i = k - 1; i >= 0; i--) {
+    const L = b[i];
+    for (let j = n; j >= 0; j--) {
+      let v = 0;
+      if (j < n && cells[j] !== 1 && canB[i * S + j + 1]) v = 1;
+      else if (j + L <= n && placeOK[i * S + j] && canB[(i + 1) * S + Math.min(j + L + 1, n)]) v = 1;
+      canB[i * S + j] = v;
     }
   }
-  for (let w = 0; w < 4; w++) B[n * 4 + w] = endB[w];
-  for (let i = n - 1; i >= 0; i--) {
-    const v = a[i], bb = i * 4, g = (i + 1) * 4;
-    if (v !== 1) {
-      for (let w = 0; w < 4; w++) {
-        let x = (B[g + w] >>> 1) | (w < 3 ? B[g + w + 1] << 31 : 0);
-        B[bb + w] |= (B[g + w] & gapMask[w]) | (x & closeMask[w]);
-      }
+  if (!canB[0]) return -1;
+  reachB.fill(0, 0, (k + 1) * S);
+  reachB[0] = 1;
+  for (let j = 0; j <= n; j++) {
+    for (let i = 0; i <= k; i++) {
+      if (!reachB[i * S + j]) continue;
+      if (j < n && cells[j] !== 1) reachB[i * S + j + 1] = 1;
+      if (i < k && j + b[i] <= n && placeOK[i * S + j]) reachB[(i + 1) * S + Math.min(j + b[i] + 1, n)] = 1;
     }
-    if (v !== 2) {
-      for (let w = 0; w < 4; w++) {
-        let x = (B[g + w] >>> 1) | (w < 3 ? B[g + w + 1] << 31 : 0);
-        B[bb + w] |= x & fillMask[w];
+  }
+  diff.fill(0, 0, n + 1); sepE.fill(0, 0, n);
+  for (let i = 0; i < k; i++) {
+    const L = b[i];
+    for (let s = 0; s + L <= n; s++) {
+      if (reachB[i * S + s] && placeOK[i * S + s] && canB[(i + 1) * S + Math.min(s + L + 1, n)]) {
+        diff[s]++; diff[s + L]--;
+        if (s + L < n) sepE[s + L] = 1;
       }
     }
   }
-  if (!(B[0] & 1)) return -1;
-  let ch = 0;
-  for (let i = 0; i < n; i++) {
-    if (a[i]) continue;
-    const f = i * 4, g = (i + 1) * 4;
-    let fillOK = 0, emptyOK = 0;
-    for (let w = 0; w < 4; w++) {
-      let x = (F[f + w] & fillMask[w]) << 1;
-      if (w) x |= (F[f + w - 1] & fillMask[w - 1]) >>> 31;
-      if (x & B[g + w]) fillOK = 1;
-      let y = (F[f + w] & closeMask[w]) << 1;
-      if (w) y |= (F[f + w - 1] & closeMask[w - 1]) >>> 31;
-      if (((F[f + w] & gapMask[w]) | y) & B[g + w]) emptyOK = 1;
+  let fc = 0, run = 0;
+  for (let j = 0; j < n; j++) {
+    run += diff[j];
+    const possF = run > 0;
+    let possE = sepE[j] === 1;
+    if (!possE && cells[j] !== 1) {
+      for (let i = 0; i <= k; i++) if (reachB[i * S + j] && canB[i * S + j + 1]) { possE = true; break; }
     }
-    if (!fillOK && !emptyOK) return -1;
-    if (fillOK && !emptyOK) { a[i] = 1; ch = 1; }
-    else if (emptyOK && !fillOK) { a[i] = 2; ch = 1; }
+    if (cells[j] === 0) {
+      if (possF && !possE) { forcedIdx[fc] = j; forcedVal[fc++] = 1; }
+      else if (!possF && possE) { forcedIdx[fc] = j; forcedVal[fc++] = -1; }
+      else if (!possF && !possE) return -1;
+    }
   }
-  return ch;
+  return fc;
 }
 
-function propagate(g, W, H, rows, cols, seed) {
-  const tmp = new Int8Array(Math.max(W, H));
-  const inq = new Uint8Array(W + H);
-  const q = [];
-  const push = (li) => { if (!inq[li]) { q.push(li); inq[li] = 1; } };
-  if (seed) for (const li of seed) push(li);
-  else for (let i = 0; i < W + H; i++) push(i);
-  while (q.length) {
-    const li = q.pop();
-    inq[li] = 0;
-    const isRow = li < H;
-    const n = isRow ? W : H;
-    const a = tmp.subarray(0, n);
-    for (let i = 0; i < n; i++) a[i] = isRow ? g[li * W + i] : g[i * W + (li - H)];
-    const r = lineSolve(a, isRow ? rows[li] : cols[li - H]);
-    if (r < 0) return false;
-    if (!r) continue;
-    for (let i = 0; i < n; i++) {
-      const p = isRow ? li * W + i : i * W + (li - H);
-      if (g[p] !== a[i]) { g[p] = a[i]; push(isRow ? H + i : i); }
+function enqueue(line: number) { if (!inq[line]) { inq[line] = 1; queue[qt++] = line; } }
+function assign(idx: number, v: number) {
+  g[idx] = v; trail[tl++] = idx; unk--;
+  const x = idx % W, y = (idx / W) | 0;
+  rowU[y]--; colU[x]--;
+  enqueue(y); enqueue(H + x);
+}
+function undo(mark: number) {
+  while (tl > mark) { const idx = trail[--tl]; g[idx] = 0; unk++; rowU[(idx / W) | 0]++; colU[idx % W]++; }
+  qh = 0; qt = 0; inq.fill(0);
+}
+function solveLine(line: number): number {
+  let n: number, base: number, stride: number, b: number[];
+  if (line < H) { n = W; base = line * W; stride = 1; b = RC[line]; }
+  else { n = H; base = line - H; stride = W; b = CC[line - H]; }
+  for (let j = 0; j < n; j++) cells[j] = g[base + j * stride];
+  const fc = lineSolve(n, b);
+  if (fc < 0) return -1;
+  for (let t = 0; t < fc; t++) assign(base + forcedIdx[t] * stride, forcedVal[t]);
+  return fc;
+}
+function propagate(): boolean {
+  while (qh < qt) {
+    const line = queue[qh++]; inq[line] = 0;
+    if (solveLine(line) < 0) { qh = 0; qt = 0; inq.fill(0); return false; }
+  }
+  qh = 0; qt = 0; return true;
+}
+
+// ---- belief propagation ----
+let msgR: Float64Array, msgC: Float64Array, belief: Float64Array, field: Float64Array;
+let useField = false;
+const aW = new Float64Array(128), eW = new Float64Array(128);
+const PA = new Float64Array(129), PAX = new Int32Array(129);
+const POWT = [1, 1e-200, 0, 0, 0, 0, 0, 0];
+const FB = new Float64Array(40 * 129), BB = new Float64Array(40 * 129);
+const dF = new Float64Array(130), outB = new Float64Array(128);
+
+function lineBP(n: number, b: number[]) {
+  bpLines++;
+  const k = b.length, S = n + 1;
+  PA[0] = 1; PAX[0] = 0;
+  for (let j = 0; j < n; j++) {
+    aW[j] = Math.min(1 - 1e-9, Math.max(1e-9, aW[j]));
+    eW[j] = 1 - aW[j];
+    let p = PA[j] * aW[j], x = PAX[j];
+    if (p < 1e-200) { p *= 1e200; x++; }
+    PA[j + 1] = p; PAX[j + 1] = x;
+  }
+  const prodA = (s: number, e: number) => (PA[e] / PA[s]) * POWT[PAX[e] - PAX[s]];
+  FB.fill(0, 0, (k + 1) * S); BB.fill(0, 0, (k + 1) * S);
+  FB[0] = 1;
+  for (let j = 0; j <= n; j++) {
+    for (let i = 0; i <= k; i++) {
+      const v = FB[i * S + j];
+      if (!v) continue;
+      if (j < n) FB[i * S + j + 1] += v * eW[j];
+      if (i < k && j + b[i] <= n) {
+        const L = b[i];
+        FB[(i + 1) * S + Math.min(j + L + 1, n)] += v * prodA(j, j + L) * (j + L < n ? eW[j + L] : 1);
+      }
     }
+  }
+  BB[k * S + n] = 1;
+  for (let j = n; j >= 0; j--) {
+    for (let i = k; i >= 0; i--) {
+      if (i === k && j === n) continue;
+      let v = 0;
+      if (j < n) v += eW[j] * BB[i * S + j + 1];
+      if (i < k && j + b[i] <= n) {
+        const L = b[i];
+        v += prodA(j, j + L) * (j + L < n ? eW[j + L] : 1) * BB[(i + 1) * S + Math.min(j + L + 1, n)];
+      }
+      BB[i * S + j] = v;
+    }
+  }
+  const Z = FB[k * S + n];
+  dF.fill(0, 0, n + 1);
+  for (let i = 0; i < k; i++) {
+    const L = b[i];
+    for (let s = 0; s + L <= n; s++) {
+      const w = FB[i * S + s] * prodA(s, s + L) * (s + L < n ? eW[s + L] : 1) * BB[(i + 1) * S + Math.min(s + L + 1, n)];
+      if (w > 0) { dF[s] += w; dF[s + L] -= w; }
+    }
+  }
+  let run = 0;
+  for (let j = 0; j < n; j++) {
+    run += dF[j];
+    if (!(Z > 0) || !isFinite(Z)) { outB[j] = 0.5; continue; }
+    const wE = Math.max(Z - run, 0);
+    const odds = (run / aW[j]) / Math.max(wE / eW[j], 1e-300);
+    outB[j] = odds / (1 + odds);
+  }
+}
+
+function bpSweep() {
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const idx = y * W + x;
+      if (g[idx] === 1) aW[x] = 1;
+      else if (g[idx] === -1) aW[x] = 0;
+      else if (useField) { const o = (msgC[idx] / (1 - msgC[idx])) * Math.exp(field[idx]); aW[x] = o / (1 + o); }
+      else aW[x] = msgC[idx];
+    }
+    lineBP(W, RC[y]);
+    for (let x = 0; x < W; x++) { const idx = y * W + x; msgR[idx] = Math.sqrt(msgR[idx] * outB[x]); }
+  }
+  for (let x = 0; x < W; x++) {
+    for (let y = 0; y < H; y++) {
+      const idx = y * W + x;
+      if (g[idx] === 1) aW[y] = 1;
+      else if (g[idx] === -1) aW[y] = 0;
+      else if (useField) { const o = (msgR[idx] / (1 - msgR[idx])) * Math.exp(field[idx]); aW[y] = o / (1 + o); }
+      else aW[y] = msgR[idx];
+    }
+    lineBP(H, CC[x]);
+    for (let y = 0; y < H; y++) { const idx = y * W + x; msgC[idx] = Math.sqrt(msgC[idx] * outB[y]); }
+  }
+  for (let i = 0; i < N; i++) {
+    if (g[i] === 1) belief[i] = 1;
+    else if (g[i] === -1) belief[i] = 0;
+    else {
+      let o = (msgR[i] / (1 - msgR[i])) * (msgC[i] / (1 - msgC[i]));
+      if (useField) o *= Math.exp(field[i]);
+      belief[i] = o / (1 + o);
+    }
+  }
+}
+function bpIterate(iters: number) {
+  for (let it = 0; it < iters; it++) bpSweep();
+}
+
+// ---- BP-guided DFS ----
+let nodeBudget = 0, bpBudget = 0, bpIters = 15, batchThresh = 0.49, batchCap = 60;
+let probeBudget = 0, probesUsed = 0;
+// Probing rounds: both-ways probe top-polarized cells; apply sound conclusions.
+function probeRounds(maxRounds: number): boolean {
+  for (let round = 0; round < maxRounds; round++) {
+    if (unk === 0) return true;
+    if (probesUsed >= probeBudget) return true;
+    bpIterate(12);
+    const cand: number[] = [];
+    for (let i = 0; i < N; i++) if (g[i] === 0) cand.push(i);
+    cand.sort((a, b2) => Math.abs(belief[b2] - 0.5) - Math.abs(belief[a] - 0.5));
+    let progress = 0;
+    const lim = Math.min(cand.length, 60);
+    for (let t = 0; t < lim; t++) {
+      const cell = cand[t];
+      if (g[cell] !== 0) continue;
+      if (probesUsed >= probeBudget) break;
+      probesUsed++;
+      const pr = probeCell(cell);
+      if (pr < 0) return false;
+      progress += pr;
+      if (unk === 0) return true;
+    }
+    if (progress === 0) break;
   }
   return true;
 }
-
-// Counting DP for a line: per-cell marginal probability of filled.
-function marginals(a, b) {
-  const n = a.length, k = b.length;
-  const off = [0];
-  for (let j = 0; j < k; j++) off.push(off[j] + b[j] + 1);
-  const S = off[k] + 1;
-  const F = new Float64Array((n + 1) * S);
-  const B = new Float64Array((n + 1) * S);
-  F[0] = 1;
-  for (let i = 0; i < n; i++) {
-    const v = a[i], f = i * S, g = (i + 1) * S;
-    for (let j = 0; j <= k; j++) {
-      const bj = j < k ? b[j] : 0;
-      for (let t = 0; t <= bj; t++) {
-        const c0 = F[f + off[j] + t];
-        if (!c0) continue;
-        if (v !== 1) {
-          if (t === 0) F[g + off[j]] += c0;
-          else if (t === bj) F[g + off[j + 1]] += c0;
-        }
-        if (v !== 2 && j < k && t < bj) F[g + off[j] + t + 1] += c0;
-      }
+const snapA = new Int32Array(8192), snapAv = new Int8Array(8192);
+const snapB = new Int32Array(8192), snapBv = new Int8Array(8192);
+const markVal = new Int8Array(8192), markStamp = new Int32Array(8192);
+let stamp = 0;
+function snapshot(mark: number, idxOut: Int32Array, valOut: Int8Array): number {
+  let c = 0;
+  for (let t = mark; t < tl; t++) { idxOut[c] = trail[t]; valOut[c] = g[trail[t]]; c++; }
+  return c;
+}
+// Probe a cell both ways; apply permanent conclusions. Returns #applied, or -1 if node dead.
+function probeCell(cell: number): number {
+  const mark = tl;
+  assign(cell, 1);
+  const okA = propagate();
+  const na = okA ? snapshot(mark, snapA, snapAv) : 0;
+  undo(mark);
+  assign(cell, -1);
+  const okB = propagate();
+  const nb = okB ? snapshot(mark, snapB, snapBv) : 0;
+  undo(mark);
+  if (!okA && !okB) return -1;
+  let made = 0;
+  if (!okA) { assign(cell, -1); made = 1; }
+  else if (!okB) { assign(cell, 1); made = 1; }
+  else {
+    stamp++;
+    for (let t = 0; t < na; t++) { markStamp[snapA[t]] = stamp; markVal[snapA[t]] = snapAv[t]; }
+    for (let t = 0; t < nb; t++) {
+      const idx = snapB[t];
+      if (idx !== cell && markStamp[idx] === stamp && markVal[idx] === snapBv[t] && g[idx] === 0) { assign(idx, snapBv[t]); made++; }
     }
   }
-  B[n * S + off[k]] = 1;
-  if (k) B[n * S + off[k - 1] + b[k - 1]] = 1;
-  for (let i = n - 1; i >= 0; i--) {
-    const v = a[i], bb = i * S, g = (i + 1) * S;
-    for (let j = 0; j <= k; j++) {
-      const bj = j < k ? b[j] : 0;
-      for (let t = 0; t <= bj; t++) {
-        let s = 0;
-        if (v !== 1) {
-          if (t === 0) s += B[g + off[j]];
-          else if (t === bj && j < k) s += B[g + off[j + 1]];
-        }
-        if (v !== 2 && j < k && t < bj) s += B[g + off[j] + t + 1];
-        B[bb + off[j] + t] = s;
-      }
+  if (made && !propagate()) return -1;
+  return made;
+}
+function components(): Set<number>[] {
+  const seen = new Uint8Array(N);
+  const comps: Set<number>[] = [];
+  for (let i = 0; i < N; i++) {
+    if (g[i] !== 0 || seen[i]) continue;
+    const comp = new Set<number>();
+    const stack = [i];
+    seen[i] = 1;
+    while (stack.length) {
+      const c = stack.pop()!;
+      comp.add(c);
+      const x = c % W, y = (c / W) | 0;
+      for (let xx = 0; xx < W; xx++) { const j = y * W + xx; if (g[j] === 0 && !seen[j]) { seen[j] = 1; stack.push(j); } }
+      for (let yy = 0; yy < H; yy++) { const j = yy * W + x; if (g[j] === 0 && !seen[j]) { seen[j] = 1; stack.push(j); } }
+    }
+    comps.push(comp);
+  }
+  return comps;
+}
+function search(depth: number, comp: Set<number> | null): boolean {
+  if (!propagate()) return false;
+  if (comp) {
+    let done = true;
+    for (const i of comp) if (g[i] === 0) { done = false; break; }
+    if (done) return true;
+  } else if (unk === 0) return true;
+  if (nodesUsed >= nodeBudget || bpLines >= bpBudget) return false;
+  nodesUsed++;
+  if (!comp && unk <= 900) {
+    const comps = components();
+    if (comps.length > 1) {
+      comps.sort((a, b) => a.size - b.size);
+      for (const c of comps) if (!search(depth + 1, c)) return false;
+      return unk === 0;
     }
   }
-  if (!B[0]) return null;
-  const p = new Float64Array(n);
-  for (let i = 0; i < n; i++) {
-    if (a[i] === 1) { p[i] = 1; continue; }
-    if (a[i] === 2) { p[i] = 0; continue; }
-    let cf = 0, ce = 0;
-    const f = i * S, g = (i + 1) * S;
-    for (let j = 0; j <= k; j++) {
-      const bj = j < k ? b[j] : 0;
-      for (let t = 0; t <= bj; t++) {
-        const c0 = F[f + off[j] + t];
-        if (!c0) continue;
-        if (t === 0) ce += c0 * B[g + off[j]];
-        else if (t === bj && j < k) ce += c0 * B[g + off[j + 1]];
-        if (j < k && t < bj) cf += c0 * B[g + off[j] + t + 1];
+  let bestCell = -1;
+  if (unk > 120) {
+    bpIterate(depth === 0 ? 25 : bpIters);
+    const batch: number[] = [];
+    let bestPol = -1;
+    for (let i = 0; i < N; i++) {
+      if (g[i] !== 0) continue;
+      if (comp && !comp.has(i)) continue;
+      const p = Math.abs(belief[i] - 0.5);
+      if (p > batchThresh) batch.push(i);
+      if (p > bestPol) { bestPol = p; bestCell = i; }
+    }
+    // probe top polarized cells before batching
+    if (probesUsed < probeBudget && batch.length > 0) {
+      const sorted = [...batch].sort((a, b2) => Math.abs(belief[b2] - 0.5) - Math.abs(belief[a] - 0.5));
+      let applied = 0;
+      for (let t = 0; t < Math.min(3, sorted.length); t++) {
+        if (g[sorted[t]] !== 0) continue;
+        probesUsed++;
+        const pr = probeCell(sorted[t]);
+        if (pr < 0) return false;
+        applied += pr;
+        if (unk === 0) return true;
+      }
+      if (applied > 0) return search(depth + 1, comp);
+    }
+    if (batch.length > 0) {
+      batch.sort((a, b2) => Math.abs(belief[b2] - 0.5) - Math.abs(belief[a] - 0.5));
+      const use = batch.slice(0, batchCap);
+      const mark = tl;
+      for (const idx of use) assign(idx, belief[idx] > 0.5 ? 1 : -1);
+      if (search(depth + 1, comp)) return true;
+      undo(mark);
+      if (nodesUsed >= nodeBudget || bpLines >= bpBudget) return false;
+      // batch failed: branch on least-polarized batch cell, minority value first
+      const weak = use[use.length - 1];
+      if (weak !== undefined && g[weak] === 0) {
+        const wv = belief[weak] > 0.5 ? -1 : 1;
+        let m2 = tl;
+        assign(weak, wv);
+        if (search(depth + 1, comp)) return true;
+        undo(m2);
+        if (nodesUsed >= nodeBudget || bpLines >= bpBudget) return false;
+        m2 = tl;
+        assign(weak, -wv);
+        if (search(depth + 1, comp)) return true;
+        undo(m2);
+        return false;
       }
     }
-    p[i] = cf + ce === 0 ? 0.5 : cf / (cf + ce);
+  } else {
+    let bestScore = Infinity;
+    for (let i = 0; i < N; i++) {
+      if (g[i] !== 0) continue;
+      if (comp && !comp.has(i)) continue;
+      const s = rowU[(i / W) | 0] + colU[i % W] - Math.abs(belief[i] - 0.5);
+      if (s < bestScore) { bestScore = s; bestCell = i; }
+    }
+    if (bestCell >= 0 && unk <= 400) {
+      const pr = probeCell(bestCell);
+      if (pr < 0) return false;
+      if (pr > 0) return search(depth + 1, comp);
+    }
   }
-  return p;
+  if (bestCell < 0) return unk === 0;
+  const v = belief[bestCell] > 0.5 ? 1 : -1;
+  let mark = tl;
+  assign(bestCell, v);
+  if (search(depth + 1, comp)) return true;
+  undo(mark);
+  if (nodesUsed >= nodeBudget || bpLines >= bpBudget) return false;
+  mark = tl;
+  assign(bestCell, -v);
+  if (search(depth + 1, comp)) return true;
+  undo(mark);
+  return false;
 }
 
-let work = 0;
-const WORK_CAP = 120000000;
-let workLimit = WORK_CAP;
-function propagateW(g, W, H, rows, cols, seed) {
-  const tmp = new Int8Array(Math.max(W, H));
-  const inq = new Uint8Array(W + H);
-  const q = [];
-  const push = (li) => { if (!inq[li]) { q.push(li); inq[li] = 1; } };
-  if (seed) for (const li of seed) push(li);
-  else for (let i = 0; i < W + H; i++) push(i);
-  while (q.length) {
-    const li = q.pop();
-    inq[li] = 0;
-    if (++work > workLimit) return false;
-    const isRow = li < H;
-    const n = isRow ? W : H;
-    const a = tmp.subarray(0, n);
-    for (let i = 0; i < n; i++) a[i] = isRow ? g[li * W + i] : g[i * W + (li - H)];
-    const r = lineSolve(a, isRow ? rows[li] : cols[li - H]);
-    if (r < 0) return false;
-    if (!r) continue;
-    for (let i = 0; i < n; i++) {
-      const p = isRow ? li * W + i : i * W + (li - H);
-      if (g[p] !== a[i]) { g[p] = a[i]; push(isRow ? H + i : i); }
-    }
-  }
-  return true;
+// ---- reinforced BP ----
+function assignmentDist(): number {
+  let t = 0;
+  for (let y = 0; y < H; y++) { for (let x = 0; x < W; x++) cells[x] = belief[y * W + x] > 0.5 ? 1 : 0; t += lineDist(cells, W, RC[y]); }
+  for (let x = 0; x < W; x++) { for (let y = 0; y < H; y++) cells[y] = belief[y * W + x] > 0.5 ? 1 : 0; t += lineDist(cells, H, CC[x]); }
+  return t;
 }
-
-function lineTables(a, info) {
-  const { b, off, S } = info;
-  const n = a.length, k = b.length, INF = 1e9;
-  const F = new Float64Array((n + 1) * S).fill(INF);
-  const B = new Float64Array((n + 1) * S).fill(INF);
-  F[0] = 0;
-  for (let i = 0; i < n; i++) {
-    const f = i * S, g = (i + 1) * S;
-    for (let j = 0; j <= k; j++) {
-      const bj = j < k ? b[j] : 0;
-      for (let t = 0; t <= bj; t++) {
-        const c0 = F[f + off[j] + t];
-        if (c0 >= INF) continue;
-        const ce = c0 + (a[i] === 1 ? 1 : 0);
-        if (t === 0 && ce < F[g + off[j]]) F[g + off[j]] = ce;
-        else if (t === bj && j < k && ce < F[g + off[j + 1]]) F[g + off[j + 1]] = ce;
-        if (j < k && t < bj) {
-          const cf = c0 + (a[i] === 2 ? 1 : 0);
-          if (cf < F[g + off[j] + t + 1]) F[g + off[j] + t + 1] = cf;
-        }
-      }
+// Runs reinforced BP on a fresh propagated state. Returns total distance of the belief assignment (0 = solved, grid filled).
+function reinforcedBP(gamma: number, maxIters: number): number {
+  field = new Float64Array(N);
+  useField = true;
+  let best = Infinity;
+  const bestBelief = new Float64Array(N);
+  const bestField = new Float64Array(N);
+  for (let it = 0; it < maxIters; it++) {
+    bpSweep();
+    for (let i = 0; i < N; i++) {
+      if (g[i] !== 0) continue;
+      field[i] = Math.max(-25, Math.min(25, field[i] + gamma * (2 * belief[i] - 1)));
+    }
+    if (it % 10 === 9 || it === maxIters - 1) {
+      const d = assignmentDist();
+      if (d < best) { best = d; bestBelief.set(belief); bestField.set(field); }
+      if (d === 0) break;
     }
   }
-  B[n * S + off[k]] = 0;
-  if (k) B[n * S + off[k - 1] + b[k - 1]] = 0;
-  for (let i = n - 1; i >= 0; i--) {
-    const bb = i * S, g = (i + 1) * S;
-    for (let j = 0; j <= k; j++) {
-      const bj = j < k ? b[j] : 0;
-      for (let t = 0; t <= bj; t++) {
-        let best = INF;
-        if (t === 0) best = Math.min(best, (a[i] === 1 ? 1 : 0) + B[g + off[j]]);
-        else if (t === bj && j < k) best = Math.min(best, (a[i] === 1 ? 1 : 0) + B[g + off[j + 1]]);
-        if (j < k && t < bj) best = Math.min(best, (a[i] === 2 ? 1 : 0) + B[g + off[j] + t + 1]);
-        B[bb + off[j] + t] = best;
-      }
-    }
-  }
-  return { F, B, cost: B[0] };
-}
-function forcedCost(tab, info, a, i, v) {
-  const { b, off, S } = info;
-  const k = b.length, INF = 1e9;
-  const f = i * S, g = (i + 1) * S;
-  let best = INF;
-  const add = a[i] === v ? 0 : 1;
-  for (let j = 0; j <= k; j++) {
-    const bj = j < k ? b[j] : 0;
-    for (let t = 0; t <= bj; t++) {
-      const c0 = tab.F[f + off[j] + t];
-      if (c0 >= INF) continue;
-      if (v === 2) {
-        if (t === 0) best = Math.min(best, c0 + add + tab.B[g + off[j]]);
-        else if (t === bj && j < k) best = Math.min(best, c0 + add + tab.B[g + off[j + 1]]);
-      } else if (j < k && t < bj) {
-        best = Math.min(best, c0 + add + tab.B[g + off[j] + t + 1]);
-      }
-    }
+  belief.set(bestBelief);
+  field.set(bestField);
+  if (best === 0) {
+    for (let i = 0; i < N; i++) if (g[i] === 0) g[i] = belief[i] > 0.5 ? 1 : -1;
+    unk = 0;
   }
   return best;
 }
-function lineInfo(b) {
-  const off = [0];
-  for (let j = 0; j < b.length; j++) off.push(off[j] + b[j] + 1);
-  return { b, off, S: off[b.length] + 1 };
+function mulberry(seed: number) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
-// Placement of a line closest to a (min flips), via table walk.
-function bestPlacement(a, info) {
-  const tab = lineTables(a, info);
-  const { b, off, S } = info;
-  const n = a.length, k = b.length;
-  const pl = new Int8Array(n);
-  let s = 0;
-  for (let i = 0; i < n; i++) {
-    let j = 0;
-    while (j < k && off[j + 1] <= s) j++;
-    const t = s - off[j];
-    const bj = j < k ? b[j] : 0;
-    const g = (i + 1) * S;
-    const cE = t === 0 ? (a[i] === 1 ? 1 : 0) + tab.B[g + off[j]]
-      : t === bj && j < k ? (a[i] === 1 ? 1 : 0) + tab.B[g + off[j + 1]] : 1e9;
-    const cF = j < k && t < bj ? (a[i] === 2 ? 1 : 0) + tab.B[g + off[j] + t + 1] : 1e9;
-    if (cF < cE) { pl[i] = 1; s = off[j] + t + 1; }
-    else { pl[i] = 2; s = t === 0 ? off[j] : off[j + 1]; }
+const FD = new Int32Array(40 * 129);
+function lineDist(c: Int8Array, n: number, b: number[]): number {
+  const k = b.length, S = n + 1, INF = 1e9;
+  pf[0] = 0;
+  for (let j = 0; j < n; j++) pf[j + 1] = pf[j] + c[j];
+  for (let j = 0; j <= n; j++) FD[j] = pf[j];
+  for (let i = 0; i < k; i++) {
+    const L = b[i];
+    for (let j = 0; j <= n; j++) FD[(i + 1) * S + j] = INF;
+    for (let s = 0; s + L <= n; s++) {
+      if (FD[i * S + s] >= INF) continue;
+      const v = FD[i * S + s] + (L - (pf[s + L] - pf[s])) + (s + L < n ? c[s + L] : 0);
+      const t = Math.min(s + L + 1, n);
+      if (v < FD[(i + 1) * S + t]) FD[(i + 1) * S + t] = v;
+    }
+    for (let j = 1; j <= n; j++) {
+      const v = FD[(i + 1) * S + j - 1] + c[j - 1];
+      if (v < FD[(i + 1) * S + j]) FD[(i + 1) * S + j] = v;
+    }
   }
-  return pl;
+  return FD[k * S + n];
 }
-
-// Min-conflicts local search: cell flips + whole-row placement moves, scored by
-// exact per-line min-flip costs from cached DP tables. Deterministic seeded PRNG.
-let steps = 0;
-let STEP_CAP = 30000;
-function localSearch(g0, W, H, rows, cols) {
-  const locked = new Uint8Array(W * H);
-  for (let i = 0; i < g0.length; i++) locked[i] = g0[i] ? 1 : 0;
-  let seed = 2166136261;
-  for (let i = 0; i < g0.length; i++) seed = Math.imul(seed ^ (g0[i] + 1), 16777619) >>> 0;
-  for (const b of rows) for (const v of b) seed = Math.imul(seed ^ v, 16777619) >>> 0;
-  for (const b of cols) for (const v of b) seed = Math.imul(seed ^ v, 16777619) >>> 0;
-  const rowInfo = rows.map(lineInfo), colInfo = cols.map(lineInfo);
-  const line = new Int8Array(Math.max(W, H));
-  const rowTab = new Array(H), colTab = new Array(W);
-  const rowCost = new Float64Array(H), colCost = new Float64Array(W);
-  function buildRow(g, y) {
-    for (let x = 0; x < W; x++) line[x] = g[y * W + x];
-    rowTab[y] = lineTables(line.subarray(0, W), rowInfo[y]);
-    rowCost[y] = rowTab[y].cost;
-  }
-  function buildCol(g, x) {
-    for (let y = 0; y < H; y++) line[y] = g[y * W + x];
-    colTab[x] = lineTables(line.subarray(0, H), colInfo[x]);
-    colCost[x] = colTab[x].cost;
-  }
-  function rowCells(g, y) { for (let x = 0; x < W; x++) line[x] = g[y * W + x]; return line.subarray(0, W); }
-  function colCells(g, x) { for (let y = 0; y < H; y++) line[y] = g[y * W + x]; return line.subarray(0, H); }
-
-  let guideG = null, guideTotal = Infinity;
-  for (let att = 0; att < 8; att++) {
-    let a = (seed ^ Math.imul(att + 1, 2654435761)) >>> 0;
-    const rand = () => {
-      a = (a + 0x6d2b79f5) >>> 0;
-      let t = a;
-      t = Math.imul(t ^ (t >>> 15), t | 1);
-      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-    const g = Int8Array.from(g0);
-    for (let y = 0; y < H; y++) {
-      for (let x = 0; x < W; x++) line[x] = g[y * W + x] || (rand() < 0.5 ? 1 : 2);
-      const pl = bestPlacement(line.subarray(0, W), rowInfo[y]);
-      for (let x = 0; x < W; x++) if (!locked[y * W + x]) g[y * W + x] = pl[x];
+const rowD = new Int32Array(128), colD = new Int32Array(128);
+function minConflicts(steps: number, rnd: () => number): boolean {
+  // complete grid from beliefs, respecting exact assignments
+  for (let i = 0; i < N; i++) if (g[i] === 0) g[i] = belief[i] > 0.5 ? 1 : -1;
+  const distOf = (isRow: boolean, l: number): number => {
+    if (isRow) { for (let x = 0; x < W; x++) cells[x] = g[l * W + x] === 1 ? 1 : 0; return lineDist(cells, W, RC[l]); }
+    for (let y = 0; y < H; y++) cells[y] = g[y * W + l] === 1 ? 1 : 0;
+    return lineDist(cells, H, CC[l]);
+  };
+  let cur = 0;
+  for (let y = 0; y < H; y++) { rowD[y] = distOf(true, y); cur += rowD[y]; }
+  for (let x = 0; x < W; x++) { colD[x] = distOf(false, x); cur += colD[x]; }
+  let best = cur, sinceImprove = 0;
+  const ties: number[] = [];
+  for (let s = 0; s < steps && cur > 0; s++) {
+    let pickLine = -1, pickIsRow = true;
+    const start = Math.floor(rnd() * (H + W));
+    for (let t = 0; t < H + W; t++) {
+      const l = (start + t) % (H + W);
+      if (l < H && rowD[l] > 0) { pickLine = l; pickIsRow = true; break; }
+      if (l >= H && colD[l - H] > 0) { pickLine = l - H; pickIsRow = false; break; }
     }
-    let total = 0;
-    for (let y = 0; y < H; y++) { buildRow(g, y); total += rowCost[y]; }
-    for (let x = 0; x < W; x++) { buildCol(g, x); total += colCost[x]; }
-    const tabu = new Int32Array(W * H).fill(-1e9);
-    const budget = 16000;
-    let step = 0, stall = 0, bestTotal = total;
-    while (total > 0 && step < budget && steps < STEP_CAP) {
-      step++; steps++;
-      // pick a violated line (reservoir sample)
-      let pickLi = -1, seen = 0;
-      for (let y = 0; y < H; y++) if (rowCost[y] > 0) { seen++; if (rand() < 1 / seen) pickLi = y; }
-      for (let x = 0; x < W; x++) if (colCost[x] > 0) { seen++; if (rand() < 1 / seen) pickLi = H + x; }
-      if (pickLi < 0) break;
-      const isRow = pickLi < H, li = isRow ? pickLi : pickLi - H;
-      if (stall > 250 && rand() < 0.5) {
-        // whole-row move: replace a row touching the violated line with its best placement
-        const y = isRow ? li : (rand() * H) | 0;
-        const pl = bestPlacement(rowCells(g, y), rowInfo[y]);
-        for (let x = 0; x < W; x++) if (!locked[y * W + x]) g[y * W + x] = pl[x];
-        total -= rowCost[y];
-        buildRow(g, y); total += rowCost[y];
-        for (let x = 0; x < W; x++) { total -= colCost[x]; buildCol(g, x); total += colCost[x]; }
-        stall = 0;
-        continue;
+    if (pickLine < 0) break;
+    const n = pickIsRow ? W : H;
+    let flipIdx: number;
+    if (rnd() < 0.08) {
+      const j = Math.floor(rnd() * n);
+      flipIdx = pickIsRow ? pickLine * W + j : j * W + pickLine;
+    } else {
+      let bestDelta = Infinity;
+      ties.length = 0;
+      for (let j = 0; j < n; j++) {
+        const idx = pickIsRow ? pickLine * W + j : j * W + pickLine;
+        const x = idx % W, y = (idx / W) | 0;
+        g[idx] = -g[idx];
+        const d = distOf(true, y) + distOf(false, x) - rowD[y] - colD[x];
+        g[idx] = -g[idx];
+        if (d < bestDelta) { bestDelta = d; ties.length = 0; ties.push(idx); }
+        else if (d === bestDelta) ties.push(idx);
       }
-      const n = isRow ? W : H;
-      let bestP = -1, bestDelta = 1e9, candCount = 0;
-      const noise = rand() < 0.1;
-      for (let i = 0; i < n; i++) {
-        const p = isRow ? li * W + i : i * W + li;
-        if (locked[p]) continue;
-        candCount++;
-        if (noise) { if (rand() < 1 / candCount) bestP = p; continue; }
-        const x = p % W, y = (p / W) | 0;
-        const v = g[p] === 1 ? 2 : 1;
-        const d = forcedCost(rowTab[y], rowInfo[y], rowCells(g, y), x, v) - rowCost[y]
-          + forcedCost(colTab[x], colInfo[x], colCells(g, x), y, v) - colCost[x];
-        const tabuHit = step - tabu[p] < 9 && total + d > 0;
-        if (!tabuHit && (d < bestDelta || (d === bestDelta && rand() < 0.3))) { bestDelta = d; bestP = p; }
-      }
-      if (bestP < 0) break;
-      const x = bestP % W, y = (bestP / W) | 0;
-      g[bestP] = g[bestP] === 1 ? 2 : 1;
-      tabu[bestP] = step;
-      total -= rowCost[y] + colCost[x];
-      buildRow(g, y); buildCol(g, x);
-      total += rowCost[y] + colCost[x];
-      if (total < bestTotal) { bestTotal = total; stall = 0; } else stall++;
+      flipIdx = ties[Math.floor(rnd() * ties.length)];
     }
-    if (total < guideTotal) { guideTotal = total; guideG = Int8Array.from(g); }
-    if (total === 0) return g;
-    if (steps >= STEP_CAP) break;
+    const x = flipIdx % W, y = (flipIdx / W) | 0;
+    g[flipIdx] = -g[flipIdx];
+    rowD[y] = distOf(true, y);
+    colD[x] = distOf(false, x);
+    cur = 0;
+    for (let yy = 0; yy < H; yy++) cur += rowD[yy];
+    for (let xx = 0; xx < W; xx++) cur += colD[xx];
+    if (cur < best) { best = cur; sinceImprove = 0; } else if (++sinceImprove > 800) break;
   }
-  return guideG;
+  return cur === 0;
 }
 
-// CDCL solver: lineSolve (GAC per line) as theory propagator + 1UIP learning.
-function cdclSolve(g0, W, H, rows, cols, guide, confCap) {
-  const N = W * H;
-  const val = new Int8Array(N); // 0 unassigned, 1 true(filled), 2 false(empty)
-  const level = new Int32Array(N);
-  const reason = new Array(N).fill(null); // null=decision; {lits:[...]} antecedent true-lits; {clause:idx}
-  const trail = [];
-  const trailLim = [];
-  let qhead = 0;
-  const activity = new Float64Array(N);
-  let varInc = 1;
-  const phase = new Int8Array(N); // preferred: 1 true, 2 false
-  const targetPhase = new Int8Array(N);
-  let bestTrailLen = 0;
-  for (let c = 0; c < N; c++) phase[c] = guide && guide[c] ? guide[c] : 2;
-  // heap of vars by activity
-  const heap = [];
-  const heapPos = new Int32Array(N).fill(-1);
-  function heapSwap(i, j) {
-    const a = heap[i], b = heap[j];
-    heap[i] = b; heap[j] = a; heapPos[a] = j; heapPos[b] = i;
+// ---- repair DFS guided by a reinforced-BP assignment ----
+function dfsRepair(): boolean {
+  if (!propagate()) return false;
+  if (unk === 0) return true;
+  if (nodesUsed >= nodeBudget) return false;
+  nodesUsed++;
+  const rowViol = new Uint8Array(H), colViol = new Uint8Array(W);
+  for (let y = 0; y < H; y++) { for (let x = 0; x < W; x++) cells[x] = (g[y * W + x] !== 0 ? g[y * W + x] : belief[y * W + x] > 0.5 ? 1 : -1) === 1 ? 1 : 0; rowViol[y] = lineDist(cells, W, RC[y]) > 0 ? 1 : 0; }
+  for (let x = 0; x < W; x++) { for (let y = 0; y < H; y++) cells[y] = (g[y * W + x] !== 0 ? g[y * W + x] : belief[y * W + x] > 0.5 ? 1 : -1) === 1 ? 1 : 0; colViol[x] = lineDist(cells, H, CC[x]) > 0 ? 1 : 0; }
+  let bestCell = -1, bestScore = Infinity;
+  for (let i = 0; i < N; i++) {
+    if (g[i] !== 0) continue;
+    const x = i % W, y = (i / W) | 0;
+    const viol = rowViol[y] + colViol[x];
+    const s = (2 - viol) * 1000 + rowU[y] + colU[x] - Math.abs(field[i]);
+    if (s < bestScore) { bestScore = s; bestCell = i; }
   }
-  function heapUp(i) {
-    while (i > 0) {
-      const p = (i - 1) >> 1;
-      if (activity[heap[p]] >= activity[heap[i]]) break;
-      heapSwap(p, i); i = p;
-    }
+  if (bestCell < 0) return unk === 0;
+  if (unk <= 400) {
+    const pr = probeCell(bestCell);
+    if (pr < 0) return false;
+    if (pr > 0) return dfsRepair();
   }
-  function heapDown(i) {
-    for (;;) {
-      let l = 2 * i + 1, r = l + 1, m = i;
-      if (l < heap.length && activity[heap[l]] > activity[heap[m]]) m = l;
-      if (r < heap.length && activity[heap[r]] > activity[heap[m]]) m = r;
-      if (m === i) break;
-      heapSwap(i, m); i = m;
-    }
+  const v = belief[bestCell] > 0.5 ? 1 : -1;
+  let mark = tl;
+  assign(bestCell, v);
+  if (dfsRepair()) return true;
+  undo(mark);
+  if (nodesUsed >= nodeBudget) return false;
+  mark = tl;
+  assign(bestCell, -v);
+  if (dfsRepair()) return true;
+  undo(mark);
+  return false;
+}
+function repairAttempt(fixThresh: number): boolean {
+  const mark0 = tl;
+  let fixed = 0;
+  for (let i = 0; i < N; i++) {
+    if (g[i] !== 0) continue;
+    const conf = Math.abs(Math.log(belief[i] / (1 - belief[i])));
+    if (conf > fixThresh) { assign(i, belief[i] > 0.5 ? 1 : -1); fixed++; }
   }
-  function heapPush(v) {
-    if (heapPos[v] >= 0) return;
-    heapPos[v] = heap.length;
-    heap.push(v);
-    heapUp(heap.length - 1);
+  const ok = propagate();
+  if (!ok) { undo(mark0); return false; }
+  if (dfsRepair()) return true;
+  undo(mark0);
+  return false;
+}
+
+// ---- CDCL attempt (VSIDS, long line reasons, blockers, Luby, deletion) ----
+let cTrailLit: Int32Array, ctl = 0;
+let cLevelOf: Int32Array, cReasonOf: Int32Array, cReasonPoolOff: Int32Array;
+let cReasonPool: Int32Array, cRpLen = 0;
+let cTrailLim: number[] = [], cdlevel = 0;
+let cPhase: Int8Array, cActivity: Float64Array, cVarInc = 1;
+let cSeen: Uint8Array;
+let cPool: Int32Array, cPoolLen = 0;
+let cClauseOff: number[] = [], cClauseLen: number[] = [], cClauseLbd: number[] = [], cClauseDeleted: number[] = [];
+let cWatchers: number[][] = [];
+let cClauseHead = 0;
+const cLitOf = (v: number, val: number) => (val === 1 ? v * 2 : v * 2 + 1);
+const cLitVal = (lit: number) => { const v = lit >> 1; return g[v] === 0 ? 0 : ((g[v] === 1) === (lit % 2 === 0) ? 1 : -1); };
+function cAddClause(lits: number[], lbd = 999): number {
+  const id = cClauseOff.length;
+  if (cPoolLen + lits.length > cPool.length) { const np = new Int32Array(cPool.length * 2); np.set(cPool); cPool = np; }
+  cClauseOff.push(cPoolLen); cClauseLen.push(lits.length); cClauseLbd.push(lbd); cClauseDeleted.push(0);
+  for (const l of lits) cPool[cPoolLen++] = l;
+  if (lits.length >= 2) { cWatchers[lits[0]].push(id * 16384 + lits[1]); cWatchers[lits[1]].push(id * 16384 + lits[0]); }
+  return id;
+}
+function cReasonLits(v: number) {
+  if (cReasonOf[v] >= 0) return cPool.subarray(cClauseOff[cReasonOf[v]], cClauseOff[cReasonOf[v]] + cClauseLen[cReasonOf[v]]);
+  const off = cReasonPoolOff[v];
+  const len = cReasonPool[off];
+  return cReasonPool.subarray(off + 1, off + 1 + len);
+}
+function cAssignLit(lit: number, reasonClauseId: number, poolOff: number) {
+  const v = lit >> 1;
+  g[v] = lit % 2 === 0 ? 1 : -1;
+  cLevelOf[v] = cdlevel;
+  cReasonOf[v] = reasonClauseId;
+  cReasonPoolOff[v] = poolOff;
+  cTrailLit[ctl++] = lit;
+  unk--;
+  rowU[(v / W) | 0]--; colU[v % W]--;
+  enqueue((v / W) | 0); enqueue(H + (v % W));
+}
+// CDCL line cache: 16 slots per line keyed by cells snapshot
+const CSLOTS = 16;
+let cCacheCells: Int8Array, cCacheFc: Int32Array, cCacheIdx: Int32Array, cCacheVal: Int8Array, cSlotUse: Int32Array, cUseStamp = 0;
+function cCacheFind(line: number, n: number): number {
+  for (let s = 0; s < CSLOTS; s++) {
+    const slot = line * CSLOTS + s;
+    if (cCacheFc[slot] === -2) continue;
+    const cbase = slot * 128;
+    let same = true;
+    for (let j = 0; j < n; j++) if (cCacheCells[cbase + j] !== cells[j]) { same = false; break; }
+    if (same) { cSlotUse[slot] = ++cUseStamp; return slot; }
   }
-  function heapPopMax() {
-    while (heap.length) {
-      const top = heap[0];
-      const last = heap.pop();
-      heapPos[top] = -1;
-      if (heap.length) { heap[0] = last; heapPos[last] = 0; heapDown(0); }
-      if (!val[top]) return top;
-    }
-    return -1;
+  return -1;
+}
+function cCacheStore(line: number, n: number, fc: number): number {
+  let slot = line * CSLOTS, bestUse = Infinity;
+  for (let s = 0; s < CSLOTS; s++) {
+    const sl = line * CSLOTS + s;
+    if (cCacheFc[sl] === -2) { slot = sl; break; }
+    if (cSlotUse[sl] < bestUse) { bestUse = cSlotUse[sl]; slot = sl; }
   }
-  function bump(v) {
-    activity[v] += varInc;
-    if (activity[v] > 1e100) {
-      for (let i = 0; i < N; i++) activity[i] *= 1e-100;
-      varInc *= 1e-100;
-    }
-    if (heapPos[v] >= 0) heapUp(heapPos[v]);
+  cSlotUse[slot] = ++cUseStamp;
+  const cbase = slot * 128;
+  cCacheFc[slot] = fc;
+  for (let j = 0; j < n; j++) cCacheCells[cbase + j] = cells[j];
+  for (let t = 0; t < fc; t++) { cCacheIdx[cbase + t] = forcedIdx[t]; cCacheVal[cbase + t] = forcedVal[t]; }
+  return slot;
+}
+function cSolveLine(line: number): number {
+  let n: number, base: number, stride: number, b: number[];
+  if (line < H) { n = W; base = line * W; stride = 1; b = RC[line]; }
+  else { n = H; base = line - H; stride = W; b = CC[line - H]; }
+  for (let j = 0; j < n; j++) cells[j] = g[base + j * stride];
+  let slot = cCacheFind(line, n);
+  let fc: number;
+  if (slot >= 0) {
+    fc = cCacheFc[slot];
+    const cbase = slot * 128;
+    for (let t = 0; t < fc; t++) { forcedIdx[t] = cCacheIdx[cbase + t]; forcedVal[t] = cCacheVal[cbase + t]; }
+  } else {
+    fc = lineSolve(n, b);
+    slot = cCacheStore(line, n, fc);
   }
-  {
-    const tmpA = new Int8Array(Math.max(W, H));
-    const logit = new Float64Array(N);
-    for (let li = 0; li < H + W; li++) {
-      const isRow = li < H, n = isRow ? W : H;
-      const a = tmpA.subarray(0, n);
-      for (let i = 0; i < n; i++) a[i] = isRow ? g0[li * W + i] : g0[i * W + (li - H)];
-      const p = marginals(a, isRow ? rows[li] : cols[li - H]);
-      if (!p) continue;
-      for (let i = 0; i < n; i++) {
-        const pc = Math.min(0.999999, Math.max(0.000001, p[i]));
-        logit[isRow ? li * W + i : i * W + (li - H)] += Math.log(pc / (1 - pc));
-      }
-    }
-    for (let c = 0; c < N; c++) {
-      activity[c] = Math.abs(logit[c]) + (guide && guide[c] && (logit[c] >= 0) === (guide[c] === 1) ? 3 : 0);
-      if (!g0[c] && guide && guide[c]) phase[c] = guide[c];
-      else if (!g0[c]) phase[c] = logit[c] >= 0 ? 1 : 2;
-    }
+  if (fc < 0) {
+    const lits: number[] = [];
+    for (let j = 0; j < n; j++) if (cells[j] !== 0) lits.push(cLitOf(base + j * stride, -cells[j]));
+    return cAddClause(lits, 2);
   }
-  for (let c = 0; c < N; c++) heapPush(c);
-  // clauses: learned only. lit encoding: 2*v + (sign?1:0); sign 0 = positive x, 1 = not x
-  const clauses = []; // {lits:Int32Array, lbd, act, deleted}
-  const watchers = new Array(2 * N);
-  for (let i = 0; i < 2 * N; i++) watchers[i] = [];
-  function litVal(l) {
-    const v = val[l >> 1];
-    if (!v) return 0;
-    return (l & 1) ? (v === 2 ? 1 : -1) : (v === 1 ? 1 : -1);
+  if (fc === 0) return -1;
+  const negs: number[] = [];
+  for (let j = 0; j < n; j++) if (cells[j] !== 0) negs.push(cLitOf(base + j * stride, -cells[j]));
+  const fIdx = Array.from(forcedIdx.subarray(0, fc)), fVal = Array.from(forcedVal.subarray(0, fc));
+  for (let t = 0; t < fc; t++) {
+    const idx = base + fIdx[t] * stride;
+    if (g[idx] !== 0) continue;
+    const lit = cLitOf(idx, fVal[t]);
+    if (cRpLen + negs.length + 2 > cReasonPool.length) { const np = new Int32Array(cReasonPool.length * 2); np.set(cReasonPool); cReasonPool = np; }
+    const off = cRpLen;
+    cReasonPool[cRpLen++] = negs.length + 1;
+    cReasonPool[cRpLen++] = lit;
+    for (const nl of negs) cReasonPool[cRpLen++] = nl;
+    cAssignLit(lit, -1, off);
   }
-  function trueLit(v) { return 2 * v + (val[v] === 1 ? 0 : 1); }
-  const lineQueue = [];
-  const inLineQ = new Uint8Array(H + W);
-  const lineVer = new Int32Array(H + W);
-  const solvedVer = new Int32Array(H + W).fill(-1);
-  let lsCalls = 0;
-  function enqueueLines(v) {
-    const y = (v / W) | 0, x = v % W;
-    lineVer[y]++;
-    lineVer[H + x]++;
-    if (!inLineQ[y]) { inLineQ[y] = 1; lineQueue.push(y); }
-    if (!inLineQ[H + x]) { inLineQ[H + x] = 1; lineQueue.push(H + x); }
+  return -1;
+}
+interface Budget { nodes: number; bpLines: number; mcSteps: number; work: number; share: number }
+function resetState(rnd: (() => number) | null, jitter: number) {
+  g = new Int8Array(N);
+  trail = new Int32Array(N); tl = 0;
+  rowU = new Int32Array(H).fill(W); colU = new Int32Array(W).fill(H);
+  unk = N;
+  queue = new Int32Array(65536); qh = 0; qt = 0; inq = new Uint8Array(H + W);
+  msgR = new Float64Array(N); msgC = new Float64Array(N); belief = new Float64Array(N).fill(0.5);
+  field = new Float64Array(N); useField = false;
+  for (let i = 0; i < N; i++) {
+    const j = rnd && jitter > 0 ? (rnd() - 0.5) * 2 * jitter : 0;
+    msgR[i] = 0.5 + j;
+    msgC[i] = 0.5 - j;
   }
-  function assign(l, rsn) {
-    const v = l >> 1;
-    val[v] = (l & 1) ? 2 : 1;
-    level[v] = trailLim.length;
-    reason[v] = rsn;
-    trail.push(l);
-    enqueueLines(v);
-  }
-  function cancelUntil(lvl) {
-    if (trailLim.length <= lvl) return;
-    const lim = trailLim[lvl];
-    for (let i = trail.length - 1; i >= lim; i--) {
-      const v = trail[i] >> 1;
-      phase[v] = val[v];
-      val[v] = 0;
-      reason[v] = null;
-      lineVer[(v / W) | 0]++;
-      lineVer[H + (v % W)]++;
-      heapPush(v);
-    }
-    trail.length = lim;
-    trailLim.length = lvl;
-    qhead = Math.min(qhead, trail.length);
-  }
-  // clause UP: returns conflict clause idx or -1
-  function propagateClauses() {
-    while (qhead < trail.length) {
-      const p = trail[qhead++];
-      const falseLit = p ^ 1;
-      const ws = watchers[falseLit];
-      let i = 0;
-      while (i < ws.length) {
-        const ci = ws[i];
-        const cl = clauses[ci];
-        if (cl.deleted) { ws[i] = ws[ws.length - 1]; ws.pop(); continue; }
-        const lits = cl.lits;
-        if (lits[0] === falseLit) { lits[0] = lits[1]; lits[1] = falseLit; }
-        // lits[1] is the watched false lit
-        if (litVal(lits[0]) === 1) { i++; continue; }
+  for (let l = 0; l < H + W; l++) enqueue(l);
+}
+function cPropagate(): number {
+  for (;;) {
+    while (cClauseHead < ctl) {
+      const lit = cTrailLit[cClauseHead++];
+      const falseLit = lit ^ 1;
+      const ws = cWatchers[falseLit];
+      let wi = 0;
+      let confCid = -1;
+      while (wi < ws.length) {
+        const entry = ws[wi];
+        const cid = (entry / 16384) | 0;
+        if (cLitVal(entry % 16384) === 1) { wi++; continue; }
+        const off = cClauseOff[cid], len = cClauseLen[cid];
+        if (len < 2) { wi++; continue; }
+        if (cPool[off] === falseLit) { cPool[off] = cPool[off + 1]; cPool[off + 1] = falseLit; ws[wi] = cid * 16384 + cPool[off]; }
+        if (cPool[off + 1] !== falseLit) { wi++; continue; }
+        const v0 = cLitVal(cPool[off]);
+        if (v0 === 1) { ws[wi] = cid * 16384 + cPool[off]; wi++; continue; }
         let found = -1;
-        for (let k = 2; k < lits.length; k++) {
-          if (litVal(lits[k]) !== -1) { found = k; break; }
-        }
+        for (let k = 2; k < len; k++) if (cLitVal(cPool[off + k]) !== -1) { found = k; break; }
         if (found >= 0) {
-          const t = lits[1]; lits[1] = lits[found]; lits[found] = t;
-          watchers[lits[1]].push(ci);
-          ws[i] = ws[ws.length - 1]; ws.pop();
+          if (v0 === -1 && cLitVal(cPool[off + found]) === 0) {
+            let un = 0, unPos = -1, sat = false;
+            for (let k = 0; k < len; k++) { const vv = cLitVal(cPool[off + k]); if (vv === 1) { sat = true; break; } if (vv === 0) { un++; unPos = k; } }
+            if (!sat && un === 1) {
+              if (confCid < 0) {
+                const unLit = cPool[off + unPos];
+                cPool[off + unPos] = cPool[off + 1]; cPool[off + 1] = unLit;
+                cWatchers[unLit].push(cid * 16384 + cPool[off]);
+                ws[wi] = ws[ws.length - 1]; ws.pop();
+                cPool[off + 1] = cPool[off]; cPool[off] = unLit;
+                cAssignLit(unLit, cid, -1);
+                continue;
+              }
+              wi++; continue;
+            }
+          }
+          const tmp = cPool[off + 1]; cPool[off + 1] = cPool[off + found]; cPool[off + found] = tmp;
+          cWatchers[cPool[off + 1]].push(cid * 16384 + cPool[off]);
+          ws[wi] = ws[ws.length - 1]; ws.pop();
           continue;
         }
-        const v0 = litVal(lits[0]);
-        if (v0 === -1) return ci;
-        assign(lits[0], { clause: ci });
-        i++;
+        if (v0 === -1) { if (confCid < 0) confCid = cid; wi++; continue; }
+        if (confCid < 0) cAssignLit(cPool[off], cid, -1);
+        wi++;
       }
+      if (confCid >= 0) return confCid;
     }
-    return -1;
+    let anyLine = false;
+    while (qh < qt) {
+      const line = queue[qh++]; inq[line] = 0; anyLine = true;
+      const conf = cSolveLine(line);
+      if (conf >= 0) return conf;
+    }
+    qh = 0; qt = 0;
+    if (!anyLine && cClauseHead >= ctl) return -1;
+    if (cClauseHead >= ctl && qh >= qt) return -1;
   }
-  const lineArr = new Int8Array(Math.max(W, H));
-  // line propagation: returns conflict lits array (true lits) or null
-  function propagateLines() {
-    while (lineQueue.length) {
-      const li = lineQueue.pop();
-      inLineQ[li] = 0;
-      if (solvedVer[li] === lineVer[li]) continue;
-      solvedVer[li] = lineVer[li];
-      lsCalls++;
-      const isRow = li < H, n = isRow ? W : H;
-      const a = lineArr.subarray(0, n);
-      const assigned = [];
-      for (let i = 0; i < n; i++) {
-        const c = isRow ? li * W + i : i * W + (li - H);
-        a[i] = val[c];
-        if (val[c]) assigned.push(trueLit(c));
-      }
-      const before = Int8Array.from(a);
-      const r = lineSolve(a, isRow ? rows[li] : cols[li - H]);
-      if (r === -1) {
-        // minimize conflict: greedily drop assigned cells not needed for contradiction
-        const clue = isRow ? rows[li] : cols[li - H];
-        const cur = Int8Array.from(a);
-        let checks = 0;
-        for (let i = 0; i < n; i++) {
-          if (!cur[i]) continue;
-          if (checks > 80) break;
-          const savedV = cur[i];
-          cur[i] = 0;
-          const t2 = Int8Array.from(cur);
-          checks++;
-          if (lineSolve(t2, clue) !== -1) cur[i] = savedV;
-        }
-        const lits = [];
-        for (let i = 0; i < n; i++) {
-          if (!cur[i]) continue;
-          const c = isRow ? li * W + i : i * W + (li - H);
-          lits.push(trueLit(c));
-        }
-        return lits;
-      }
-      if (r === 1) {
-        for (let i = 0; i < n; i++) {
-          if (before[i] || !a[i]) continue;
-          const c = isRow ? li * W + i : i * W + (li - H);
-          assign(2 * c + (a[i] === 1 ? 0 : 1), { lits: assigned, line: li, pos: i, val: a[i], tight: null });
-        }
-      }
-    }
-    return null;
+}
+function cCancelUntil(level: number) {
+  if (cdlevel <= level) return;
+  const target = cTrailLim[level];
+  for (let t = ctl - 1; t >= target; t--) {
+    const v = cTrailLit[t] >> 1;
+    cPhase[v] = g[v];
+    g[v] = 0;
+    cReasonOf[v] = -1; cReasonPoolOff[v] = -1;
+    unk++; rowU[(v / W) | 0]++; colU[v % W]++;
+    cHeapPush(v);
   }
-  function propagateAll() {
-    for (;;) {
-      const ci = propagateClauses();
-      if (ci >= 0) {
-        const cl = clauses[ci];
-        const lits = [];
-        for (const l of cl.lits) lits.push(l ^ 1); // true lits of the conflict
-        return lits;
-      }
-      const conf = propagateLines();
-      if (conf) return conf;
-      if (qhead >= trail.length && !lineQueue.length) return null;
-    }
-  }
-  const seen = new Uint8Array(N);
-  const tightArr = new Int8Array(Math.max(W, H));
-  const tightCache = new Map();
-  const witnessF = new Uint32Array(72 * 4);
-  // witness placement of line with partial assignment a (0=unknown), or null
-  function witness(a, clue) {
-    const n = a.length, k = clue.length;
-    const { fillMask, closeMask, gapMask, endB } = lineMasks(clue);
-    const F = witnessF;
-    F.fill(0, 0, (n + 1) * 4);
-    F[0] = 1;
-    for (let i = 0; i < n; i++) {
-      const v = a[i], f = i * 4, g = (i + 1) * 4;
-      if (v !== 1) for (let w = 0; w < 4; w++) {
-        let x = (F[f + w] & closeMask[w]) << 1;
-        if (w) x |= (F[f + w - 1] & closeMask[w - 1]) >>> 31;
-        F[g + w] |= (F[f + w] & gapMask[w]) | x;
-      }
-      if (v !== 2) for (let w = 0; w < 4; w++) {
-        let x = (F[f + w] & fillMask[w]) << 1;
-        if (w) x |= (F[f + w - 1] & fillMask[w - 1]) >>> 31;
-        F[g + w] |= x;
-      }
-    }
-    let endState = -1;
-    for (let w = 0; w < 4; w++) {
-      const bits = F[n * 4 + w] & endB[w];
-      if (bits) { endState = w * 32 + (31 - Math.clz32(bits)); break; }
-    }
-    if (endState < 0) return null;
-    const off = lineMasks(clue).off;
-    const pl = new Int8Array(n);
-    let s = endState;
-    for (let i = n - 1; i >= 0; i--) {
-      let j = k;
-      while (j > 0 && off[j] > s) j--;
-      const t = s - off[j];
-      let done = false;
-      if (a[i] !== 2 && t > 0) {
-        const ps = s - 1;
-        if (F[i * 4 + (ps >> 5)] & (1 << (ps & 31))) { pl[i] = 1; s = ps; done = true; }
-      }
-      if (!done && a[i] !== 1) {
-        if (t === 0) {
-          if (F[i * 4 + (s >> 5)] & (1 << (s & 31))) { pl[i] = 2; done = true; }
-          else if (j > 0) {
-            const ps = off[j - 1] + clue[j - 1];
-            if (F[i * 4 + (ps >> 5)] & (1 << (ps & 31))) { pl[i] = 2; s = ps; done = true; }
-          }
-        }
-      }
-      if (!done) return null;
-    }
-    return pl;
-  }
-  function tightReason(rsn) {
-    if (rsn.tight) return rsn.tight;
-    const li = rsn.line;
-    if (li === undefined || rsn.lits.length <= 12) { rsn.tight = rsn.lits; return rsn.tight; }
-    let h = 2166136261;
-    for (const l of rsn.lits) h = Math.imul(h ^ (l + 1), 16777619);
-    h = (Math.imul(h ^ li, 16777619) ^ rsn.pos) >>> 0;
-    const cached = tightCache.get(h);
-    if (cached && cached.li === li && cached.pos === rsn.pos && cached.val === rsn.val) {
-      const litSet = new Set(rsn.lits);
-      let subset = true;
-      for (const l of cached.S) if (!litSet.has(l)) { subset = false; break; }
-      if (subset) { rsn.tight = cached.S; return cached.S; }
-    }
-    const isRow = li < H, n = isRow ? W : H;
-    const clue = isRow ? rows[li] : cols[li - H];
-    const ants = rsn.lits.map((l) => {
-      const v = l >> 1;
-      const pos = isRow ? v % W : (v / W) | 0;
-      return { pos, val: (l & 1) ? 2 : 1, lit: l };
-    });
-    const S = [];
-    const test = tightArr.subarray(0, n);
-    const opp = rsn.val === 1 ? 2 : 1;
-    for (let iter = 0; iter < 40; iter++) {
-      test.fill(0);
-      for (const a2 of S) test[a2.pos] = a2.val;
-      test[rsn.pos] = opp;
-      const w = witness(test, clue);
-      if (!w) break;
-      // find antecedent blocking this witness (disagrees with w), prefer closest to rsn.pos
-      let best = null, bestD = Infinity;
-      for (const a2 of ants) {
-        if (w[a2.pos] !== a2.val && !S.includes(a2)) {
-          const d = Math.abs(a2.pos - rsn.pos);
-          if (d < bestD) { bestD = d; best = a2; }
-        }
-      }
-      if (!best) break; // should not happen
-      S.push(best);
-    }
-    rsn.tight = S.map((a2) => a2.lit);
-    { // verify; fall back to full reason if tightening failed
-      const t3 = new Int8Array(n);
-      for (const a2 of S) t3[a2.pos] = a2.val;
-      const r3 = lineSolve(t3, clue);
-      if (r3 === -1 || t3[rsn.pos] !== rsn.val) rsn.tight = rsn.lits;
-    }
-    if (tightCache.size < 200000) tightCache.set(h, { li, pos: rsn.pos, val: rsn.val, S: rsn.tight });
-    return rsn.tight;
-  }
-  function analyze(confLits) {
-    const learnt = [0];
-    let pathC = 0;
-    let p = -1;
-    let idx = trail.length - 1;
-    let cur = confLits;
-    const curLevel = trailLim.length;
-    for (;;) {
-      for (const tl of cur) {
-        const v = tl >> 1;
-        if (seen[v] || level[v] === 0) continue;
-        bump(v);
-        seen[v] = 1;
-        if (level[v] >= curLevel) pathC++;
-        else learnt.push(tl ^ 1);
-      }
-      while (idx >= 0 && !seen[trail[idx] >> 1]) idx--;
-      p = trail[idx--];
-      seen[p >> 1] = 0;
-      pathC--;
-      if (pathC <= 0) break;
-      const rsn = reason[p >> 1];
-      if (!rsn) break; // decision: should not happen with pathC>0
-      if (rsn.clause !== undefined) {
-        const cl = clauses[rsn.clause];
-        cur = [];
-        for (const l of cl.lits) if (l !== p) cur.push(l ^ 1);
-      } else {
-        cur = tightReason(rsn);
-      }
-    }
-    learnt[0] = p ^ 1;
-    // self-subsuming minimization (MiniSat style): seen[] marks learnt vars here
-    const origLearnt = [...learnt];
-    let abstract = 0;
-    for (const l of learnt) abstract |= 1 << (level[l >> 1] & 31);
-    const toc = [];
-    const stack = [];
-    function litRedundant(v) {
-      stack.length = 0;
-      stack.push(v);
-      const top = toc.length;
-      while (stack.length) {
-        const u = stack.pop();
-        const rsn = reason[u];
-        if (!rsn) { for (let i = top; i < toc.length; i++) seen[toc[i]] = 0; toc.length = top; return false; }
-        let ants;
-        if (rsn.clause !== undefined) {
-          ants = [];
-          for (const l of clauses[rsn.clause].lits) if ((l >> 1) !== u) ants.push(l >> 1);
-        } else ants = rsn.lits.map((l) => l >> 1);
-        for (const w of ants) {
-          if (!seen[w] && level[w] > 0) {
-            if (reason[w] && ((1 << (level[w] & 31)) & abstract)) {
-              seen[w] = 1;
-              stack.push(w);
-              toc.push(w);
-            } else {
-              for (let i = top; i < toc.length; i++) seen[toc[i]] = 0;
-              toc.length = top;
-              return false;
-            }
-          }
-        }
-      }
-      return true;
-    }
-    const minimized = [learnt[0]];
-    for (let i = 1; i < learnt.length; i++) {
-      if (!litRedundant(learnt[i] >> 1)) minimized.push(learnt[i]);
-    }
-    learnt.length = 0;
-    learnt.push(...minimized);
-    for (const v of toc) seen[v] = 0;
-    for (const l of origLearnt) seen[l >> 1] = 0;
-    // LBD
-    const lvls = new Set();
-    for (const l of learnt) lvls.add(level[l >> 1]);
-    return { learnt, lbd: lvls.size };
-  }
-  function addClause(lits, lbd) {
-    const ci = clauses.length;
-    clauses.push({ lits: Int32Array.from(lits), lbd, act: 0, deleted: false });
-    if (lits.length >= 2) {
-      watchers[lits[0]].push(ci);
-      watchers[lits[1]].push(ci);
-    }
-    return ci;
-  }
-  function reduceDB() {
-    const alive = clauses.filter((c) => !c.deleted);
-    if (alive.length < 30000) return;
-    alive.sort((a, b) => (a.lbd - b.lbd) || (b.act - a.act));
-    const kill = alive.slice(alive.length >> 1);
-    for (const c of kill) if (c.lbd > 2) c.deleted = true;
-  }
-  // root assignments from g0
-  for (let c = 0; c < N; c++) if (g0[c]) assign(2 * c + (g0[c] === 1 ? 0 : 1), null);
-  for (let c = 0; c < N; c++) if (g0[c]) { level[c] = 0; reason[c] = { lits: [] }; }
-  let conf = propagateAll();
-  if (conf) return null;
-  let conflicts = 0;
-  const placementQueue = [];
-  function computePlacementQueue() {
-    // find line with min placement count (<=48), enumerate placements, queue best placement cells
-    const tmpA = new Int8Array(Math.max(W, H));
-    let bLine = -1, bCnt = Infinity;
-    for (let li = 0; li < H + W; li++) {
-      const isRow = li < H, n = isRow ? W : H;
-      const a = tmpA.subarray(0, n);
-      let u = 0;
-      for (let i = 0; i < n; i++) { const c = isRow ? li * W + i : i * W + (li - H); a[i] = val[c]; if (!val[c]) u++; }
-      if (!u) continue;
-      const b = isRow ? rows[li] : cols[li - H], k = b.length;
-      const off = [0];
-      for (let j = 0; j < k; j++) off.push(off[j] + b[j] + 1);
-      const S = off[k] + 1;
-      let cur = new Float64Array(S), nxt = new Float64Array(S);
-      cur[0] = 1;
-      for (let i = 0; i < n; i++) {
-        nxt.fill(0);
-        const fx = a[i];
-        for (let j = 0; j <= k; j++) {
-          const bj = j < k ? b[j] : 0;
-          for (let t = 0; t <= bj; t++) {
-            const c0 = cur[off[j] + t];
-            if (!c0) continue;
-            if (fx !== 1) {
-              if (t === 0) nxt[off[j]] += c0;
-              else if (t === bj) nxt[off[j + 1]] += c0;
-            }
-            if (fx !== 2 && j < k && t < bj) nxt[off[j] + t + 1] += c0;
-          }
-        }
-        const ta = cur; cur = nxt; nxt = ta;
-      }
-      const cnt = cur[off[k]] + (k ? cur[off[k - 1] + b[k - 1]] : 0);
-      if (cnt > 0 && cnt < bCnt) { bCnt = cnt; bLine = li; }
-    }
-    if (bLine < 0 || bCnt > 48) return;
-    const isRow = bLine < H, n = isRow ? W : H;
-    const b = isRow ? rows[bLine] : cols[bLine - H], k = b.length;
-    const a = tmpA.subarray(0, n);
-    for (let i = 0; i < n; i++) a[i] = val[isRow ? bLine * W + i : i * W + (bLine - H)];
-    const p = marginals(a, b);
-    if (!p) return;
-    const off = [0];
-    for (let j = 0; j < k; j++) off.push(off[j] + b[j] + 1);
-    const S = off[k] + 1;
-    const sufMin = new Array(k + 1).fill(0);
-    for (let j = k - 1; j >= 0; j--) sufMin[j] = b[j] + (j + 1 < k ? 1 + sufMin[j + 1] : 0);
-    const pls = [];
-    const row = new Int8Array(n);
-    let nodesE = 0;
-    (function rec(x, j, t, sc) {
-      if (pls.length >= 64 || ++nodesE > 60000) return;
-      const need = t > 0 ? (b[j] - t) + (j + 1 < k ? 1 + sufMin[j + 1] : 0) : sufMin[j];
-      if (n - x < need) return;
-      if (x === n) {
-        if (j === k || (j === k - 1 && t === b[j])) pls.push({ row: Int8Array.from(row), sc });
-        return;
-      }
-      const bj = j < k ? b[j] : 0;
-      const fx = a[x];
-      const pc = Math.min(0.999999, Math.max(0.000001, p[x]));
-      const lg = Math.log(pc / (1 - pc));
-      const opts = [];
-      if (fx !== 2 && j < k && t < bj) opts.push(1);
-      if (fx !== 1 && (t === 0 || t === bj)) opts.push(2);
-      opts.sort((u, v2) => (v2 === 1 ? lg : -lg) - (u === 1 ? lg : -lg));
-      for (const v of opts) {
-        row[x] = v;
-        rec(x + 1, v === 1 ? j : (t === 0 ? j : j + 1), v === 1 ? t + 1 : 0, sc + (v === 1 ? lg : -lg));
-        if (pls.length >= 64 || nodesE > 60000) return;
-      }
-    })(0, 0, 0, 0);
-    if (!pls.length) return;
-    pls.sort((x, y2) => y2.sc - x.sc);
-    const best = pls[0].row;
-    const cells = [];
-    for (let i = 0; i < n; i++) {
-      const c = isRow ? bLine * W + i : i * W + (bLine - H);
-      if (!val[c]) cells.push({ c, v: best[i], act: activity[c] });
-    }
-    cells.sort((x, y2) => x.act - y2.act);
-    for (const { c, v } of cells) { phase[c] = v; placementQueue.push(c); }
-  }
-  let lubyIdx = 1;
-  function luby(i) {
-    let k = 1;
-    while ((1 << k) - 1 < i) k++;
-    if (i === (1 << k) - 1) return 1 << (k - 1);
-    return luby(i - (1 << (k - 1)) + 1);
-  }
-  let restartAt = 100 * luby(lubyIdx);
+  ctl = target;
+  cClauseHead = Math.min(cClauseHead, ctl);
+  cTrailLim.length = level;
+  cdlevel = level;
+  qh = 0; qt = 0; inq.fill(0);
+}
+let cHeap: number[] = [];
+let cHeapPos: Int32Array;
+function cHeapSwap(a: number, b: number) { const t = cHeap[a]; cHeap[a] = cHeap[b]; cHeap[b] = t; cHeapPos[cHeap[a]] = a; cHeapPos[cHeap[b]] = b; }
+function cHeapUp(i: number) { while (i > 0) { const p = (i - 1) >> 1; if (cActivity[cHeap[p]] >= cActivity[cHeap[i]]) break; cHeapSwap(p, i); i = p; } }
+function cHeapDown(i: number) {
   for (;;) {
-    conf = propagateAll();
-    if (!conf) {
-      // if all assigned, verify every line; a violated line becomes a conflict
-      let allAssigned = trail.length >= N;
-      if (allAssigned) {
-        for (let li = 0; li < H + W && !conf; li++) {
-          const isRow = li < H, n = isRow ? W : H;
-          const a = lineArr.subarray(0, n);
-          const assigned = [];
-          for (let i = 0; i < n; i++) {
-            const c = isRow ? li * W + i : i * W + (li - H);
-            a[i] = val[c];
-            assigned.push(trueLit(c));
-          }
-          if (lineSolve(a, isRow ? rows[li] : cols[li - H]) === -1) conf = assigned;
-        }
+    let m = i; const l = 2 * i + 1, r = l + 1;
+    if (l < cHeap.length && cActivity[cHeap[l]] > cActivity[cHeap[m]]) m = l;
+    if (r < cHeap.length && cActivity[cHeap[r]] > cActivity[cHeap[m]]) m = r;
+    if (m === i) break;
+    cHeapSwap(m, i); i = m;
+  }
+}
+function cHeapPush(v: number) { if (cHeapPos[v] >= 0) return; cHeapPos[v] = cHeap.length; cHeap.push(v); cHeapUp(cHeap.length - 1); }
+function cHeapPop(): number {
+  const top = cHeap[0];
+  const last = cHeap.pop() as number;
+  cHeapPos[top] = -1;
+  if (cHeap.length) { cHeap[0] = last; cHeapPos[last] = 0; cHeapDown(0); }
+  return top;
+}
+function cBump(v: number) {
+  cActivity[v] += cVarInc;
+  if (cActivity[v] > 1e100) { for (let i = 0; i < N; i++) cActivity[i] *= 1e-100; cVarInc *= 1e-100; }
+  if (cHeapPos[v] >= 0) cHeapUp(cHeapPos[v]);
+}
+const cLearned: number[] = [];
+const cLbdMark = new Int32Array(10000);
+let cLbdStamp = 0;
+function cAnalyze(confId: number): { btLevel: number; lbd: number } {
+  cLearned.length = 0;
+  cLearned.push(-1);
+  let pathC = 0;
+  let p = -1;
+  let idx = ctl - 1;
+  let clause = cPool.subarray(cClauseOff[confId], cClauseOff[confId] + cClauseLen[confId]);
+  let first = true;
+  let btLevel = 0;
+  do {
+    for (let j = first ? 0 : 1; j < clause.length; j++) {
+      const lit = clause[j];
+      const v = lit >> 1;
+      if (!cSeen[v] && cLevelOf[v] > 0) {
+        cBump(v);
+        cSeen[v] = 1;
+        if (cLevelOf[v] >= cdlevel) pathC++;
+        else { cLearned.push(lit); if (cLevelOf[v] > btLevel) btLevel = cLevelOf[v]; }
       }
     }
-    if (conf) {
-      conflicts++;
-      work++;
-      if (trailLim.length === 0) return null;
-      const { learnt, lbd } = analyze(conf);
-      varInc *= 1.0526315789; // 1/0.95
-      let bt = 0, btIdx = 1;
-      for (let i = 1; i < learnt.length; i++) {
-        const lv = level[learnt[i] >> 1];
-        if (lv > bt) { bt = lv; btIdx = i; }
+    while (!cSeen[cTrailLit[idx] >> 1]) idx--;
+    p = cTrailLit[idx--];
+    cSeen[p >> 1] = 0;
+    pathC--;
+    first = false;
+    if (pathC > 0) clause = cReasonLits(p >> 1);
+  } while (pathC > 0);
+  cLearned[0] = p ^ 1;
+  for (let j = 1; j < cLearned.length; j++) cSeen[cLearned[j] >> 1] = 0;
+  cVarInc *= 1 / 0.95;
+  cLbdStamp++;
+  let lbd = 0;
+  for (let j = 0; j < cLearned.length; j++) {
+    const L = cLevelOf[cLearned[j] >> 1];
+    if (L < cLbdMark.length && cLbdMark[L] !== cLbdStamp) { cLbdMark[L] = cLbdStamp; lbd++; }
+  }
+  return { btLevel, lbd };
+}
+function cLuby(i: number): number {
+  let k = 1;
+  while ((1 << k) - 1 < i) k++;
+  if (i === (1 << k) - 1) return 1 << (k - 1);
+  return cLuby(i - (1 << (k - 1)) + 1);
+}
+function cReduceDB() {
+  const protect = new Set<number>();
+  for (let t = 0; t < ctl; t++) { const r = cReasonOf[cTrailLit[t] >> 1]; if (r >= 0) protect.add(r); }
+  const cand: number[] = [];
+  for (let cid = 0; cid < cClauseOff.length; cid++) {
+    if (cClauseDeleted[cid] || protect.has(cid)) continue;
+    if (cClauseLen[cid] <= 2) continue;
+    if (cClauseLbd[cid] <= 3) continue;
+    cand.push(cid);
+  }
+  cand.sort((a, b) => cClauseLbd[b] - cClauseLbd[a]);
+  const delCount = Math.floor(cand.length / 2);
+  for (let i = 0; i < delCount; i++) cClauseDeleted[cand[i]] = 1;
+  for (let i = 0; i < cWatchers.length; i++) cWatchers[i].length = 0;
+  for (let cid = 0; cid < cClauseOff.length; cid++) {
+    if (cClauseDeleted[cid]) continue;
+    if (cClauseLen[cid] >= 2) { const o = cClauseOff[cid]; cWatchers[cPool[o]].push(cid * 16384 + cPool[o + 1]); cWatchers[cPool[o + 1]].push(cid * 16384 + cPool[o]); }
+  }
+}
+function cdclAttempt(maxConflicts: number): boolean {
+  cTrailLit = new Int32Array(N); ctl = 0;
+  cLevelOf = new Int32Array(N); cReasonOf = new Int32Array(N).fill(-1); cReasonPoolOff = new Int32Array(N).fill(-1);
+  cReasonPool = new Int32Array(1 << 20); cRpLen = 0;
+  cTrailLim = []; cdlevel = 0;
+  cPhase = new Int8Array(N).fill(1); cActivity = new Float64Array(N); cVarInc = 1;
+  cSeen = new Uint8Array(N);
+  cPool = new Int32Array(1 << 22); cPoolLen = 0;
+  cClauseOff = []; cClauseLen = []; cClauseLbd = []; cClauseDeleted = [];
+  cWatchers = Array.from({ length: 2 * N }, () => []);
+  cClauseHead = 0;
+  cHeap = []; cHeapPos = new Int32Array(N).fill(-1);
+  cCacheCells = new Int8Array((H + W) * CSLOTS * 128);
+  cCacheFc = new Int32Array((H + W) * CSLOTS).fill(-2);
+  cCacheIdx = new Int32Array((H + W) * CSLOTS * 128);
+  cCacheVal = new Int8Array((H + W) * CSLOTS * 128);
+  cSlotUse = new Int32Array((H + W) * CSLOTS);
+  cUseStamp = 0;
+  const conf0 = cPropagate();
+  if (conf0 >= 0) return false;
+  bpIterate(30);
+  for (let i = 0; i < N; i++) {
+    cPhase[i] = belief[i] > 0.5 ? 1 : -1;
+    const bl = Math.min(0.999999, Math.max(0.000001, belief[i]));
+    cActivity[i] = Math.min(20, Math.abs(Math.log(bl / (1 - bl))));
+    cHeapPush(i);
+  }
+  let conflicts = 0, restartBase = 0, restarts = 0;
+  let restartLimit = 100 * cLuby(1);
+  let sinceReduce = 0;
+  for (;;) {
+    const conf = cPropagate();
+    if (conf >= 0) {
+      conflicts++; sinceReduce++;
+      if (conflicts > maxConflicts) return false;
+      if (cdlevel === 0) return false;
+      const { btLevel, lbd } = cAnalyze(conf);
+      const cid = cAddClause(cLearned.slice(), lbd);
+      cCancelUntil(btLevel);
+      cAssignLit(cLearned[0], cid, -1);
+      if (conflicts - restartBase >= restartLimit) {
+        cCancelUntil(0);
+        restarts++;
+        restartBase = conflicts;
+        restartLimit = 100 * cLuby(restarts + 1);
+        if (cClauseOff.length > 20000 && sinceReduce >= 2000) { cReduceDB(); sinceReduce = 0; }
       }
-      if (learnt.length > 1) { const t = learnt[1]; learnt[1] = learnt[btIdx]; learnt[btIdx] = t; }
-      cancelUntil(bt);
-      const ci = addClause(learnt, lbd);
-      assign(learnt[0], { clause: ci });
-      if (conflicts % 3000 === 0) {
-        // dynamic phases from marginals on level-0 assignment
-        const tmpA = new Int8Array(Math.max(W, H));
-        const logit = new Float64Array(N);
-        for (let li = 0; li < H + W; li++) {
-          const isRow = li < H, n = isRow ? W : H;
-          const a = tmpA.subarray(0, n);
-          for (let i = 0; i < n; i++) { const c = isRow ? li * W + i : i * W + (li - H); a[i] = level[c] === 0 ? val[c] : 0; }
-          const p = marginals(a, isRow ? rows[li] : cols[li - H]);
-          if (!p) continue;
-          for (let i = 0; i < n; i++) {
-            const pc = Math.min(0.999999, Math.max(0.000001, p[i]));
-            logit[isRow ? li * W + i : i * W + (li - H)] += Math.log(pc / (1 - pc));
-          }
-        }
-        for (let c = 0; c < N; c++) phase[c] = logit[c] >= 0 ? 1 : 2;
-      }
-      if (conflicts % 2000 === 0) {
-        reduceDB();
-      }
-      if (conflicts >= restartAt) {
-        cancelUntil(0);
-        lubyIdx++;
-        restartAt = conflicts + 100 * luby(lubyIdx);
-      }
-      if (conflicts > confCap) return null;
     } else {
-      const v = heapPopMax();
-      if (v < 0) {
-        const g = new Int8Array(N);
-        for (let c = 0; c < N; c++) g[c] = val[c];
-        return g;
-      }
-      trailLim.push(trail.length);
-      assign(2 * v + (phase[v] === 1 ? 0 : 1), null);
+      if (unk === 0) return true;
+      let v = -1;
+      while (cHeap.length) { const c = cHeapPop(); if (g[c] === 0) { v = c; break; } }
+      if (v < 0) return unk === 0;
+      cTrailLim.push(ctl);
+      cdlevel++;
+      cAssignLit(cLitOf(v, cPhase[v]), -1, -1);
     }
   }
 }
-
-function lineCosts(grid, W, H, rows, cols) {
-  const costs = new Float64Array(H + W);
-  const tmp = new Int8Array(Math.max(W, H));
-  for (let li = 0; li < H + W; li++) {
-    const isRow = li < H, n = isRow ? W : H;
-    const b = isRow ? rows[li] : cols[li - H];
-    const a = tmp.subarray(0, n);
-    for (let i = 0; i < n; i++) a[i] = isRow ? grid[li * W + i] : grid[i * W + (li - H)];
-    const off = [0];
-    for (let j = 0; j < b.length; j++) off.push(off[j] + b[j] + 1);
-    costs[li] = lineTables(a, { b, off, S: off[b.length] + 1 }).cost;
+let cdclPool = 20000;
+function solvePuzzle(budget: Budget, seed: number): boolean {
+  lineSolves = 0; bpLines = 0; nodesUsed = 0; probesUsed = 0;
+  const share = budget.share;
+  // attempt 1: BP-decimation DFS (no probing: probing hurts trajectories here)
+  nodeBudget = Math.floor((300 + 6000 * share) * 0.4); bpBudget = Math.floor((30000 + 1800000 * share) * 0.55);
+  probeBudget = 0;
+  bpIters = 10; batchThresh = 0.49; batchCap = 60;
+  resetState(null, 0);
+  if (!propagate()) return false;
+  if (!probeRounds(25)) return false;
+  if (unk === 0) return true;
+  if (search(0, null)) return true;
+  // attempt 2: reinforced BP + probing + DFS
+  {
+    nodeBudget = Math.floor((300 + 6000 * share) * 0.65); bpBudget = Math.floor((30000 + 1800000 * share) * 0.65);
+    probeBudget = 3000;
+    batchCap = 40;
+    resetState(mulberry(seed + 1013904223), 0.05);
+    if (!propagate()) return false;
+    const d = reinforcedBP(0.1, 400);
+    if (d === 0) return true;
+    if (!probeRounds(15)) return false;
+    if (unk === 0) return true;
+    if (search(0, null)) return true;
   }
-  return costs;
+  // attempt 3: CDCL
+  if (cdclPool > 0) {
+    const maxConf = Math.min(cdclPool, Math.floor(5000 + 12000 * share));
+    if (maxConf > 500) {
+      cdclPool -= maxConf;
+      resetState(null, 0);
+      if (cdclAttempt(maxConf)) return true;
+    }
+  }
+  // attempt 4: plain BP + probing + DFS, different jitter
+  {
+    nodeBudget = Math.floor((300 + 6000 * share) * 0.9); bpBudget = Math.floor((30000 + 1800000 * share) * 0.9);
+    probeBudget = 4500;
+    batchCap = 30;
+    resetState(mulberry(seed + 2246822519), 0.15);
+    if (!propagate()) return false;
+    if (!probeRounds(15)) return false;
+    if (unk === 0) return true;
+    if (search(0, null)) return true;
+  }
+  // fallback: propagated state + BP beliefs + min-conflicts
+  resetState(null, 0);
+  if (!propagate()) return false;
+  bpIterate(30);
+  const rnd = mulberry(seed);
+  for (let r = 0; r < 2; r++) {
+    const saved = Int8Array.from(g);
+    if (minConflicts(budget.mcSteps, rnd)) return true;
+    g.set(saved);
+  }
+  return false;
 }
 
-function gridSolves(grid, W, H, rows, cols) {
-  const costs = lineCosts(grid, W, H, rows, cols);
-  for (let i = 0; i < costs.length; i++) if (costs[i] > 0) return false;
-  return true;
-}
-
-function solve(W, H, rows, cols) {
-  work = 0;
-  steps = 0;
-  workLimit = WORK_CAP;
-  const g0 = new Int8Array(W * H);
-  if (!propagate(g0, W, H, rows, cols, null)) return { g: g0, W, H };
-  let done = true;
-  for (let i = 0; i < g0.length; i++) if (!g0[i]) { done = false; break; }
-  if (done) return { g: g0, W, H };
-  STEP_CAP = W * H > 2600 ? 5000 : 30000;
-  const guide = localSearch(g0, W, H, rows, cols);
-  if (guide && gridSolves(guide, W, H, rows, cols)) return { g: guide, W, H };
-  const area = W * H;
-  const confCap = area <= 900 ? 30000 : area <= 2600 ? 40000 : 1000;
-  const r = cdclSolve(g0, W, H, rows, cols, guide ?? g0, confCap);
-  if (r) return { g: r, W, H };
-  return { g: g0, W, H };
-}
-
-for (const id of readdirSync(I).sort()) {
-  const lines = readFileSync(join(I, id, 'puzzle.txt'), 'utf8').trim().split('\n');
-  const [W0, H0] = lines[0].split(' ').map(Number);
-  const parse = (s) => {
-    const p = s.trim().split(/\s+/).map(Number);
-    return p.length === 1 && p[0] === 0 ? [] : p;
+// ---- main ----
+const parseClue = (s: string): number[] => {
+  const p = s.trim().split(/\s+/).map(Number);
+  return p.length === 1 && p[0] === 0 ? [] : p;
+};
+const ids = readdirSync(I).sort();
+const puzzles = ids.map((id) => {
+  const raw = readFileSync(join(I, id, 'puzzle.txt'), 'utf8');
+  const lines = raw.trim().split('\n');
+  const [w, h] = lines[0].split(' ').map(Number);
+  let seed = 2166136261;
+  for (const ch of raw) seed = Math.imul(seed ^ ch.charCodeAt(0), 16777619);
+  return { id, w, h, rows: lines.slice(1, 1 + h).map(parseClue), cols: lines.slice(1 + h, 1 + h + w).map(parseClue), seed };
+});
+const totalCells = puzzles.reduce((a, p) => a + p.w * p.h, 0);
+// solve smallest first; write each output as soon as its instance finishes
+const order = [...puzzles].sort((a, b) => a.w * a.h - b.w * b.h);
+for (const p of order) {
+  W = p.w; H = p.h; N = W * H; RC = p.rows; CC = p.cols;
+  const share = N / totalCells;
+  const budget: Budget = {
+    nodes: Math.floor(300 + 6000 * share),
+    bpLines: Math.floor(30000 + 1800000 * share),
+    mcSteps: 1500,
+    work: Math.floor(300000 + 2600000 * share),
+    share,
   };
-  const rows = lines.slice(1, 1 + H0).map(parse);
-  const cols = lines.slice(1 + H0, 1 + H0 + W0).map(parse);
-  const { g, W, H } = solve(W0, H0, rows, cols);
-  const out = [];
+  const solved = solvePuzzle(budget, p.seed);
+  const rows: string[] = [];
   for (let y = 0; y < H; y++) {
     let s = '';
     for (let x = 0; x < W; x++) s += g[y * W + x] === 1 ? '#' : '.';
-    out.push(s);
+    rows.push(s);
   }
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), out.join('\n') + '\n');
+  mkdirSync(join(O, p.id), { recursive: true });
+  writeFileSync(join(O, p.id, 'solution.txt'), rows.join('\n') + '\n');
 }
